@@ -1,0 +1,8 @@
+# Ignore everything, then allow only safe files
+*
+
+!.gitignore
+!README.md
+!requirements.txt
+!*.py
+!*.bat

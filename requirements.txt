@@ -1,0 +1,6 @@
+langgraph
+httpx
+beautifulsoup4
+openpyxl
+pyyaml
+pydantic
