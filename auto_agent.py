@@ -7,6 +7,9 @@
 4. Finds a contact email (in the post, or on the company website).
 5. Writes a draft with Gemini. You only choose: approve / feedback / skip / quit.
    On approve the draft is saved and a Gmail compose window opens, ready to send.
+
+NEW: a company (or an email address) you already approved is never shown again.
+     The list is kept in output/sent_companies.json.
 """
 import html as htmllib
 import json
@@ -32,6 +35,7 @@ BASE = Path(__file__).parent
 OUT = BASE / "output" / "drafts"
 OUT.mkdir(parents=True, exist_ok=True)
 DONE_FILE = BASE / "output" / "auto_done.json"
+SENT_FILE = BASE / "output" / "sent_companies.json"
 KW_FILE = BASE / "output" / "keywords.json"
 KEY_FILE = BASE / "key.txt"
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"}
@@ -47,6 +51,7 @@ FRESHER_RE = re.compile(r"\b(freshers?|interns?|internships?|entry[- ]level|new[
 SENIOR_RE = re.compile(r"\b(senior|sr\.?|lead|staff|principal|manager|director|head of|architect|vp)\b", re.I)
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 LOC_OK = ("worldwide", "anywhere", "global", "india", "apac", "asia", "remote")
+COMPANY_SUFFIX = {"inc", "llc", "ltd", "pvt", "private", "limited", "corp", "corporation", "gmbh", "co", "company", "plc"}
 
 
 # ---------------------------------------------------------------- helpers
@@ -70,6 +75,44 @@ def load_done():
 def save_done(done):
     DONE_FILE.parent.mkdir(parents=True, exist_ok=True)
     DONE_FILE.write_text(json.dumps(sorted(done)))
+
+
+# ---------------------------------------------------------------- never mail the same company twice
+def norm_company(name):
+    """'Acme', 'ACME Inc.' and 'Acme LLC - Full Stack Intern' all become 'acme'."""
+    name = re.split(r"\s[-\u2013\u2014:|]\s|\(", name or "")[0]
+    words = re.sub(r"[^a-z0-9]+", " ", name.lower()).split()
+    while len(words) > 1 and words[-1] in COMPANY_SUFFIX:
+        words.pop()
+    return " ".join(words)
+
+
+def load_sent():
+    """Companies and emails you already approved. Old drafts in output/drafts are imported too."""
+    companies, emails = set(), set()
+    if SENT_FILE.exists():
+        try:
+            data = json.loads(SENT_FILE.read_text(encoding="utf-8"))
+            companies.update(data.get("companies", []))
+            emails.update(data.get("emails", []))
+        except Exception:
+            pass
+    for f in OUT.glob("*.txt"):
+        try:
+            first = f.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+        except Exception:
+            continue
+        if first.lower().startswith("to:"):
+            e = first[3:].strip().lower()
+            if "@" in e:
+                emails.add(e)
+    return companies, emails
+
+
+def save_sent(companies, emails):
+    SENT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SENT_FILE.write_text(json.dumps({"companies": sorted(companies), "emails": sorted(emails)}, indent=1),
+                         encoding="utf-8")
 
 
 def clean_html(s):
@@ -107,7 +150,6 @@ def pick_email(emails, domain=""):
         if e.split("@")[0] in GOOD_PREFIX:
             s -= 5
         return s
-
     return sorted(clean, key=score)[0]
 
 
@@ -310,7 +352,8 @@ def src_hn():
                 continue
             head = text.split("|")
             out.append({"company": head[0].strip()[:60], "title": " | ".join(x.strip() for x in head[1:3])[:100],
-                        "loc": " | ".join(x.strip() for x in head[2:4])[:80], "desc": text[:2500], "url": f"https://news.ycombinator.com/item?id={c.get('id')}",
+                        "loc": " | ".join(x.strip() for x in head[2:4])[:80], "desc": text[:2500],
+                        "url": f"https://news.ycombinator.com/item?id={c.get('id')}",
                         "source": "Hacker News"})
     except Exception as e:
         print("  Hacker News failed:", e)
@@ -323,8 +366,10 @@ def src_yc():
         r = httpx.get("https://yc-oss.github.io/api/companies/hiring.json", timeout=60, follow_redirects=True, headers=UA)
         for c in r.json():
             if c.get("website"):
-                out.append({"company": c["name"], "title": "", "desc": (c.get("one_liner") or "") + " " + (c.get("long_description") or "")[:600],
-                            "url": c["website"], "site": c["website"], "source": "YC startup", "team": c.get("team_size") or 999})
+                out.append({"company": c["name"], "title": "",
+                            "desc": (c.get("one_liner") or "") + " " + (c.get("long_description") or "")[:600],
+                            "url": c["website"], "site": c["website"], "source": "YC startup",
+                            "team": c.get("team_size") or 999})
     except Exception as e:
         print("  YC list failed:", e)
     return out
@@ -349,8 +394,8 @@ def filter_leads(raw, kws, prefer=()):
             if SENIOR_RE.search(title) and not FRESHER_RE.search(title):
                 continue
             L["fresher"], L["score"] = True, (2 if kw_title else 1) + (1 if FRESHER_RE.search(title) else 0)
-            if any(w in ((L.get("loc") or "") + " " + desc[:300]).lower() for w in prefer):
-                L["score"] += 2
+        if any(w in ((L.get("loc") or "") + " " + desc[:300]).lower() for w in prefer):
+            L["score"] += 2
         good.append(L)
     random.shuffle(good)
     good.sort(key=lambda L: (-L["score"], L.get("team", 0)))
@@ -416,7 +461,7 @@ def main():
         return
     key = get_key()
     done = load_done()
-
+    sent_cos, sent_emails = load_sent()
     kws = get_keywords(profile, key)
     print("Searching for fresher roles matching:", ", ".join(kws))
     raw = []
@@ -433,15 +478,18 @@ def main():
     if not leads:
         print("Nothing matched. Try: 4_AUTO.bat again later, or edit output\\keywords.json (delete it to regenerate).")
         return
-
     shown = 0
-    skipped_done = skipped_noemail = 0
+    skipped_done = skipped_noemail = skipped_sent = 0
     for L in leads:
         if shown >= count:
             break
         ident = f"{L['company']}|{L['title']}"
         if ident in done or not L["company"]:
             skipped_done += 1
+            continue
+        co_key = norm_company(L["company"])
+        if co_key in sent_cos:
+            skipped_sent += 1
             continue
         print(f"Checking {L['company']} - {L['title'] or 'general'} [{L['source']}] ...")
         email = pick_email(EMAIL_RE.findall(L["desc"])) if L["source"] == "Hacker News" else None
@@ -454,6 +502,11 @@ def main():
         if not email:
             print("  No contact email found, moving on.")
             skipped_noemail += 1
+            done.add(ident)
+            continue
+        if email in sent_emails:
+            print(f"  Already mailed {email} earlier, skipping.")
+            skipped_sent += 1
             done.add(ident)
             continue
         try:
@@ -517,7 +570,12 @@ def main():
                 webbrowser.open(url)
                 print("Gmail compose is opening, just press Send there.")
                 print("(If the body is empty, press Ctrl+V. The email is already copied.)")
+                # remember right now, so this company / email is never shown again
+                sent_cos.add(co_key)
+                sent_emails.add(email)
+                save_sent(sent_cos, sent_emails)
                 done.add(ident)
+                save_done(done)
                 shown += 1
                 break
             if c == "r":
@@ -534,9 +592,9 @@ def main():
                 save_done(done)
                 print("Bye.")
                 return
-        save_done(done)
     save_done(done)
-    print(f"\nFinished. Drafts handled: {shown}. Skipped: {skipped_done} already handled, {skipped_noemail} with no email found.")
+    print(f"\nFinished. Drafts handled: {shown}. Skipped: {skipped_done} already handled, "
+          f"{skipped_sent} already mailed company/email, {skipped_noemail} with no email found.")
     if shown == 0 and skipped_done:
         print("Tip: delete the file output\\auto_done.json to reset the 'already handled' list.")
     print("Drafts are in output\\drafts. Run 4_AUTO.bat again for more.")
