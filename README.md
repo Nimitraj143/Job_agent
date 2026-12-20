@@ -2,6 +2,10 @@
 
 A Python tool that finds fresher and intern openings, drafts an application email with Gemini, tailors a resume to the job description, and shares it through Google Drive. You review every email and press **Send** yourself.
 
+> **Also available as an AI agent skill on Agensi:**
+> https://www.agensi.io/skills/job-application-agent
+> Works with Claude Code, Cursor, Codex and other agents. Free to install.
+
 ## How it works
 
 1. **Keywords:** Gemini reads your profile and suggests job titles to search for.
